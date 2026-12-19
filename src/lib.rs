@@ -115,7 +115,35 @@ fn is_safelisted_request_header(header: &str) -> bool {
         .any(|safelisted| safelisted.eq_ignore_ascii_case(header))
 }
 
+/// Appends each of `headers` that `list` does not already hold. Header names compare
+/// case-insensitively.
+fn extend_unique(
+    list: &mut Vec<HeaderName<'static>>,
+    headers: impl IntoIterator<Item = HeaderName<'static>>,
+) {
+    for header in headers {
+        if !list.contains(&header) {
+            list.push(header);
+        }
+    }
+}
+
 impl AllowHeaders {
+    /// Adds to the allowed headers. `Any` already covers every name, so it stays `Any`.
+    fn extend(&mut self, headers: impl IntoIterator<Item = HeaderName<'static>>) {
+        match self {
+            Self::Any => {}
+            Self::List(list) => extend_unique(list, headers),
+            Self::Safelisted => {
+                let mut list = Vec::new();
+                extend_unique(&mut list, headers);
+                if !list.is_empty() {
+                    *self = Self::List(list);
+                }
+            }
+        }
+    }
+
     fn allows(&self, header: &str) -> bool {
         match self {
             Self::Safelisted => false,
@@ -138,6 +166,23 @@ enum ExposeHeaders {
 
     /// Send a literal `*`.
     Any,
+}
+
+impl ExposeHeaders {
+    /// Adds to the exposed headers. `Any` already covers every name, so it stays `Any`.
+    fn extend(&mut self, headers: impl IntoIterator<Item = HeaderName<'static>>) {
+        match self {
+            Self::Any => {}
+            Self::List(list) => extend_unique(list, headers),
+            Self::Safelisted => {
+                let mut list = Vec::new();
+                extend_unique(&mut list, headers);
+                if !list.is_empty() {
+                    *self = Self::List(list);
+                }
+            }
+        }
+    }
 }
 
 /// Cross-origin resource sharing.
@@ -251,6 +296,9 @@ impl Cors {
     /// listed, because a browser exempts them from the preflight method check whatever this
     /// says; listing them anyway is harmless. Every other method has to be named.
     ///
+    /// Calls accumulate: each one adds to the methods already allowed rather than replacing
+    /// them, and a method named more than once is listed once.
+    ///
     /// ```
     /// # use trillium_cors::Cors;
     /// # use trillium::Method;
@@ -258,7 +306,11 @@ impl Cors {
     ///     .allow_methods([Method::Get, Method::Post, Method::Delete]);
     /// ```
     pub fn allow_methods(mut self, methods: impl IntoIterator<Item = Method>) -> Self {
-        self.allow_methods = methods.into_iter().collect();
+        for method in methods {
+            if !self.allow_methods.contains(&method) {
+                self.allow_methods.push(method);
+            }
+        }
         self
     }
 
@@ -271,17 +323,27 @@ impl Cors {
     /// for the three form encodings. A preflight naming it means the page intends something
     /// else, `application/json` most often, so it is treated as needing permission.
     ///
+    /// Calls accumulate: each one adds to the headers already allowed rather than replacing
+    /// them, so a list that comes from somewhere else can be combined with an application's
+    /// own. Names compare case-insensitively, and one given more than once is listed once.
+    ///
     /// ```
     /// # use trillium_cors::Cors;
     /// # use trillium::KnownHeaderName;
     /// let cors = Cors::allow_origins(["https://app.example.com"])
     ///     .allow_headers([KnownHeaderName::ContentType, KnownHeaderName::Authorization]);
+    ///
+    /// const FROM_A_LIBRARY: [&str; 2] = ["content-type", "x-client-version"];
+    /// let cors = Cors::allow_origins(["https://app.example.com"])
+    ///     .allow_headers(FROM_A_LIBRARY)
+    ///     .allow_headers(["authorization"]);
     /// ```
     pub fn allow_headers<N>(mut self, headers: impl IntoIterator<Item = N>) -> Self
     where
         N: Into<HeaderName<'static>>,
     {
-        self.allow_headers = AllowHeaders::List(headers.into_iter().map(Into::into).collect());
+        self.allow_headers
+            .extend(headers.into_iter().map(Into::into));
         self
     }
 
@@ -290,6 +352,9 @@ impl Cors {
     /// Sent as a literal `*`, except on a handler that also allows credentials — there `*` is
     /// an ordinary header name rather than a wildcard, so the headers the preflight asked for
     /// are named individually instead.
+    ///
+    /// This takes precedence over [`Cors::allow_headers`] whichever is called first: there is
+    /// nothing a list could add to every header.
     pub fn allow_any_header(mut self) -> Self {
         self.allow_headers = AllowHeaders::Any;
         self
@@ -308,6 +373,9 @@ impl Cors {
     /// it can always read (`cache-control`, `content-language`, `content-length`,
     /// `content-type`, `expires`, `last-modified`, and `pragma`).
     ///
+    /// Calls accumulate: each one adds to the headers already exposed rather than replacing
+    /// them. Names compare case-insensitively, and one given more than once is listed once.
+    ///
     /// ```
     /// # use trillium_cors::Cors;
     /// # use trillium::KnownHeaderName;
@@ -315,12 +383,18 @@ impl Cors {
     ///     .expose_headers([KnownHeaderName::ContentDisposition]);
     /// let cors = Cors::allow_origins(["https://app.example.com"])
     ///     .expose_headers(["x-request-id", "x-total-count"]);
+    ///
+    /// const FROM_A_LIBRARY: [&str; 2] = ["x-request-id", "x-total-count"];
+    /// let cors = Cors::allow_origins(["https://app.example.com"])
+    ///     .expose_headers(FROM_A_LIBRARY)
+    ///     .expose_headers(["x-rate-limit-remaining"]);
     /// ```
     pub fn expose_headers<N>(mut self, headers: impl IntoIterator<Item = N>) -> Self
     where
         N: Into<HeaderName<'static>>,
     {
-        self.expose_headers = ExposeHeaders::List(headers.into_iter().map(Into::into).collect());
+        self.expose_headers
+            .extend(headers.into_iter().map(Into::into));
         self
     }
 
@@ -329,6 +403,8 @@ impl Cors {
     /// This exposes headers the application may not have thought of as public — whatever a
     /// reverse proxy appended, request ids, `server`, anything left over from debugging.
     /// Prefer naming them with [`Cors::expose_headers`].
+    ///
+    /// This takes precedence over [`Cors::expose_headers`] whichever is called first.
     ///
     /// A browser ignores `*` here on a credentialed request, so on a handler that also calls
     /// [`Cors::allow_credentials`] this exposes nothing at all. Name the headers instead.
